@@ -1,0 +1,562 @@
+name: MacOS ARM64
+run-name: "${{ inputs.build_only && 'MacOS ARM64 · manual build' || format('MacOS ARM64 · source run #{0}.{1}', inputs.source_run_id, inputs.source_run_attempt) }} · ${{ inputs.source_sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_only:
+        description: Build a main-branch commit without release provenance.
+        required: false
+        default: false
+        type: boolean
+      source_sha:
+        description: Exact source commit SHA.
+        required: true
+        type: string
+      source_ref:
+        description: Source Git ref.
+        required: true
+        type: string
+      source_run_id:
+        description: Source Release workflow run ID.
+        required: false
+        type: string
+      source_run_attempt:
+        description: Source Release workflow run attempt.
+        required: false
+        type: string
+      version:
+        description: Display version from the source commit.
+        required: true
+        type: string
+      appupdateversion:
+        description: Update version from the source commit.
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.source_ref }}-${{ inputs.build_only && 'build-only' || 'release' }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: MacOS arm64
+    runs-on: macos-26
+    timeout-minutes: 359
+
+    env:
+      REPO_NAME: 'AyuGramDesktop-Plus'
+      PREPARE_PATH: 'Telegram/build/prepare/prepare.py'
+      TARGET_ARCH: arm64
+      CMAKE_ARCH: arm64
+      UPDATER_PREFIX: td-update-mac-arm-
+      UPSTREAM_DEPS_REPO: Kindness-Net/AstraGram-Desktop-macOS-Build
+      DEPS_RELEASE_PREFIX: deps-macos-arm64-v5-
+      SUBMODULES_PREFIX: macos-submodules-arm64-v1-
+      RUST_CACHE_PREFIX: macos-twidget-rust-arm64-v1-
+      CCACHE_KEY_PREFIX: macos-ccache-v2-arm64-
+      # 单架构独占整仓 10 GB Actions Cache，冷依赖托管在公开 Release。
+      CCACHE_MAXSIZE: 7.5G
+      CCACHE_COMPRESSLEVEL: '5'
+      CCACHE_LIMIT_MULTIPLE: '0.90'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CCACHE_DIR: ${{ github.workspace }}/.ayugram-ccache
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+
+    steps:
+      - name: Check out repository.
+        uses: actions/checkout@v7
+        with:
+          repository: Kindness-Net/AstraGram-Desktop
+          ref: ${{ inputs.source_sha }}
+          submodules: false
+          fetch-depth: 1
+          path: ${{ env.REPO_NAME }}
+          persist-credentials: false
+
+      - name: Check out cache maintenance scripts.
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .builder-ci
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Compute source fingerprints.
+        id: fingerprints
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/submodules_cache.py fingerprints \
+            --repo "$REPO_NAME" \
+            --rust-extra "macos-${CMAKE_ARCH}" \
+            --paths-file "$RUNNER_TEMP/submodule-paths.txt"
+
+      - name: Restore submodules cache.
+        id: cache-submodules
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/submodules-cache
+          key: ${{ env.SUBMODULES_PREFIX }}${{ steps.fingerprints.outputs.submodules_hash }}
+
+      - name: First set up.
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+          formulae=()
+          command -v ninja >/dev/null || formulae+=(ninja)
+          command -v ccache >/dev/null || formulae+=(ccache)
+          command -v zstd >/dev/null || formulae+=(zstd)
+          command -v pkg-config >/dev/null || formulae+=(pkg-config)
+          if ((${#formulae[@]})); then
+            brew install "${formulae[@]}"
+          fi
+
+          sudo mdutil -a -i off
+
+          xcodeKey=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
+          echo "XCODE_CACHE_KEY=$xcodeKey" >> "$GITHUB_ENV"
+          mkdir -p "$CCACHE_DIR"
+
+      - name: Populate submodules.
+        id: populate-submodules
+        run: |
+          set -euo pipefail
+          archive=".builder-ci/submodules-cache/submodules.tar.zst"
+          if [ "${{ steps.cache-submodules.outputs.cache-hit }}" = "true" ] && [ -f "$archive" ]; then
+            echo "Restoring submodules from cache..."
+            zstd -dc "$archive" | tar -xf - -C "$REPO_NAME"
+            rm -f "$archive"
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          else
+            echo "Cloning submodules in parallel..."
+            git -C "$REPO_NAME" submodule update --init --recursive --depth 1 --jobs 8
+            mkdir -p .builder-ci/submodules-cache
+            tar --exclude='.git' -cf - -C "$REPO_NAME" -T "$RUNNER_TEMP/submodule-paths.txt" \
+              | zstd -T0 -3 -f -o "$archive"
+            echo "source=clone" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate source request.
+        if: ${{ !inputs.build_only }}
+        working-directory: ${{ env.REPO_NAME }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+          VERSION: ${{ inputs.version }}
+          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/build_provenance.py validate-source \
+            --repository Kindness-Net/AstraGram-Desktop \
+            --sha "$SOURCE_SHA" \
+            --ref "$SOURCE_REF" \
+            --run-id "$SOURCE_RUN_ID" \
+            --run-attempt "$SOURCE_RUN_ATTEMPT" \
+            --version "$VERSION" \
+            --appupdateversion "$APP_UPDATE_VERSION" \
+            --workflow-path .github/workflows/build-release.yml
+
+      - name: Validate standalone source.
+        if: ${{ inputs.build_only }}
+        shell: bash
+        working-directory: ${{ env.REPO_NAME }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          VERSION: ${{ inputs.version }}
+          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = "KiritoXDone"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$SOURCE_REF" = "refs/heads/main"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(awk '$1 == "AppVersionStrSmall" { print $2 }' Telegram/build/version)" = "$VERSION"
+          test "$(awk '$1 == "AppUpdateVersion" { print $2 }' Telegram/build/version)" = "$APP_UPDATE_VERSION"
+          status=$(gh api "repos/Kindness-Net/AstraGram-Desktop/compare/${SOURCE_SHA}...main" --jq '.status')
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "Source SHA is not an ancestor of main: $status" >&2; exit 1 ;;
+          esac
+
+      - name: Determine libraries fingerprint.
+        id: libs-keys
+        env:
+          INPUT_HASH: ${{ hashFiles(format('{0}/{1}', env.REPO_NAME, env.PREPARE_PATH), format('{0}/Telegram/build/qt_version.py', env.REPO_NAME), format('{0}/Telegram/build/prepare/patches/*.patch', env.REPO_NAME), format('{0}/.github/scripts/trim_macos_libraries.sh', env.REPO_NAME)) }}
+        run: |
+          set -euo pipefail
+          xcode_short="${XCODE_CACHE_KEY:0:12}"
+          echo "fallback_prefix=${DEPS_RELEASE_PREFIX}${xcode_short}-" >> "$GITHUB_OUTPUT"
+          echo "tag=${DEPS_RELEASE_PREFIX}${xcode_short}-${INPUT_HASH:0:16}" >> "$GITHUB_OUTPUT"
+
+      - name: Download libraries from GitHub Releases.
+        id: release-libs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --fallback-prefix "${{ steps.libs-keys.outputs.fallback_prefix }}" \
+            --output-dir "$RUNNER_TEMP/deps-release"
+
+      # 首次启动时若本仓尚无冷依赖 Release，可直接从双架构主仓零等待引导并镜像到本仓。
+      - name: Bootstrap libraries from shared macOS build repo.
+        id: bootstrap-libs
+        if: steps.release-libs.outputs.hit == 'miss'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .builder-ci/.github/scripts/release_deps.py download \
+            --repo "$UPSTREAM_DEPS_REPO" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --fallback-prefix "${{ steps.libs-keys.outputs.fallback_prefix }}" \
+            --output-dir "$RUNNER_TEMP/deps-release"
+
+      - name: Unpack Release libraries.
+        id: unpack-release-libs
+        if: steps.release-libs.outputs.hit != 'miss' || steps.bootstrap-libs.outputs.hit != 'miss'
+        run: |
+          set -euo pipefail
+          if python3 .builder-ci/.github/scripts/release_deps.py reassemble \
+            --input-dir "$RUNNER_TEMP/deps-release" \
+            | zstd -dc | tar -xf -; then
+            test -d Libraries
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not unpack Release libraries; rebuilding."
+            rm -rf Libraries ThirdParty
+          fi
+          rm -rf "$RUNNER_TEMP/deps-release"
+
+      - name: Install dependency build tools.
+        if: >-
+          (steps.release-libs.outputs.hit != 'exact' && steps.bootstrap-libs.outputs.hit != 'exact') ||
+          steps.unpack-release-libs.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          formulae=()
+          if ! command -v automake >/dev/null || ! command -v autoreconf >/dev/null; then
+            formulae+=(automake)
+          fi
+          command -v glibtoolize >/dev/null || formulae+=(libtool)
+          command -v meson >/dev/null || formulae+=(meson)
+          command -v nasm >/dev/null || formulae+=(nasm)
+          command -v wget >/dev/null || formulae+=(wget)
+          if ((${#formulae[@]})); then
+            brew install "${formulae[@]}"
+          fi
+
+      - name: Build dependencies.
+        id: build-dependencies
+        if: >-
+          (steps.release-libs.outputs.hit != 'exact' && steps.bootstrap-libs.outputs.hit != 'exact') ||
+          steps.unpack-release-libs.outputs.restored != 'true'
+        run: |
+          set -euo pipefail
+          ./$REPO_NAME/Telegram/build/prepare/mac.sh silent
+
+      - name: Trim and publish libraries Release.
+        id: publish-libs
+        if: steps.release-libs.outputs.hit != 'exact' || steps.unpack-release-libs.outputs.restored != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.bootstrap-libs.outputs.hit }}" != "exact" ] || [ "${{ steps.unpack-release-libs.outputs.restored }}" != "true" ]; then
+            ./$REPO_NAME/.github/scripts/trim_macos_libraries.sh Libraries "$CMAKE_ARCH"
+          fi
+          archive="$RUNNER_TEMP/macos-deps-${TARGET_ARCH}.tar.zst"
+          bundle_dirs=(Libraries)
+          if [ -d ThirdParty ]; then
+            bundle_dirs+=(ThirdParty)
+          fi
+          tar -cf - "${bundle_dirs[@]}" | zstd -T0 -3 -f -o "$archive"
+          size=$(stat -f %z "$archive")
+          echo "Slimmed macOS ARM64 dependency archive: ${size} bytes"
+          python3 .builder-ci/.github/scripts/release_deps.py upload \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "${{ steps.libs-keys.outputs.tag }}" \
+            --prefix "${{ env.DEPS_RELEASE_PREFIX }}" \
+            --input-file "$archive" \
+            --keep 2
+          rm -f "$archive"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare submodules cache update.
+        id: prepare-submodules
+        if: steps.populate-submodules.outputs.source == 'clone'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.SUBMODULES_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-submodules.outputs.cache-primary-key }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix "$CCACHE_KEY_PREFIX" \
+            --protect-prefix "$RUST_CACHE_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/submodules-cache
+
+      - name: Save submodules cache.
+        if: steps.prepare-submodules.outputs.save == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .builder-ci/submodules-cache
+          key: ${{ steps.cache-submodules.outputs.cache-primary-key }}
+
+      - name: Clean submodules archive.
+        if: always()
+        run: rm -rf .builder-ci/submodules-cache
+
+      - name: Restore prebuilt Rust widget helper.
+        id: cache-rust
+        uses: actions/cache/restore@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ env.RUST_CACHE_PREFIX }}${{ steps.fingerprints.outputs.rust_hash }}
+
+      - name: Restore ccache.
+        id: cache-ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CCACHE_KEY_PREFIX }}
+
+      - name: Build AstraGram Desktop.
+        id: build-app
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          ccache_bin=$(command -v ccache)
+
+          rust_cmake_args=()
+          rust_lib="$PWD/.builder-ci/rust-cache/libtwidget_helper_ffi.a"
+          if [ -f "$rust_lib" ]; then
+            echo "Using cached libtwidget_helper_ffi.a"
+            rust_cmake_args=(-D "ASTRAGRAM_PREBUILT_WIDGET_HELPER_RUST=$rust_lib")
+          fi
+
+          cd "$REPO_NAME/Telegram"
+          ./configure.sh \
+            -G "Ninja Multi-Config" \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D CMAKE_OSX_ARCHITECTURES="$CMAKE_ARCH" \
+            -D CMAKE_AUTOMOC_COMPILER_PREDEFINES=OFF \
+            -D "CMAKE_C_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_CXX_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_OBJC_COMPILER_LAUNCHER=$ccache_bin" \
+            -D "CMAKE_OBJCXX_COMPILER_LAUNCHER=$ccache_bin" \
+            -D 'CMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp' \
+            -D 'CMAKE_OBJCXX_FLAGS=-Xclang -fno-pch-timestamp' \
+            -D TDESKTOP_API_ID=2040 \
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=OFF \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=OFF \
+            -D ASTRAGRAM_BUILD_PACKER=ON \
+            -D AYUGRAM_BUILD_PACKER=ON \
+            ${rust_cmake_args[@]+"${rust_cmake_args[@]}"}
+
+          cmake --build ../out --config Release --parallel
+
+      - name: Stage prebuilt Rust widget helper for caching.
+        id: stage-rust
+        if: ${{ !cancelled() && steps.cache-rust.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          built="$REPO_NAME/out/widget_helper_rust/libtwidget_helper_ffi.a"
+          if [ -f "$built" ]; then
+            mkdir -p .builder-ci/rust-cache
+            cp -f "$built" .builder-ci/rust-cache/libtwidget_helper_ffi.a
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare Rust cache update.
+        id: prepare-rust
+        if: ${{ !cancelled() && steps.stage-rust.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.RUST_CACHE_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-rust.outputs.cache-primary-key }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix "$CCACHE_KEY_PREFIX" \
+            --protect-prefix "$SUBMODULES_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            .builder-ci/rust-cache
+
+      - name: Save prebuilt Rust widget helper cache.
+        if: ${{ !cancelled() && steps.prepare-rust.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .builder-ci/rust-cache
+          key: ${{ steps.cache-rust.outputs.cache-primary-key }}
+
+      - name: Count ccache stats and prune stale objects.
+        id: ccache-stats
+        if: ${{ !cancelled() && steps.build-app.outcome != 'skipped' }}
+        run: |
+          set -euo pipefail
+          ccache --show-stats
+          hits=$(ccache --print-stats | awk -F'\t' '$1=="direct_cache_hit"||$1=="preprocessed_cache_hit"{s+=$2} END{print s+0}')
+          misses=$(ccache --print-stats | sed -n 's/^cache_miss\t//p' | head -1)
+          case "$misses" in (*[!0-9]*|'') misses=0;; esac
+          ccache --evict-older-than=14d --cleanup
+          echo "hits=$hits" >> "$GITHUB_OUTPUT"
+          echo "misses=$misses" >> "$GITHUB_OUTPUT"
+          {
+            echo "### macOS ARM64 Build Metrics"
+            echo "- Deps source: \`${{ steps.release-libs.outputs.hit }}\` (bootstrap: \`${{ steps.bootstrap-libs.outputs.hit || 'skipped' }}\`)"
+            echo "- Submodules: \`${{ steps.populate-submodules.outputs.source }}\`"
+            echo "- Rust widget helper: \`${{ steps.cache-rust.outputs.cache-hit == 'true' && 'cache-hit' || 'rebuilt' }}\`"
+            echo "- ccache: **${hits} hits / ${misses} misses**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare compiler cache update.
+        id: prepare-ccache
+        if: >-
+          !cancelled() &&
+          steps.ccache-stats.outcome == 'success' &&
+          (fromJSON(steps.ccache-stats.outputs.misses) >= 25 || steps.cache-ccache.outputs.cache-matched-key == '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ${{ env.CCACHE_KEY_PREFIX }}
+          CURRENT_KEY: ${{ steps.cache-ccache.outputs.cache-primary-key }}
+        run: |
+          python3 .builder-ci/.github/scripts/prepare_cache_save.py \
+            --prefix "$CACHE_PREFIX" --key "$CURRENT_KEY" \
+            --protect-prefix "$SUBMODULES_PREFIX" \
+            --protect-prefix "$RUST_CACHE_PREFIX" \
+            --max-repo-bytes 9200000000 \
+            "$CCACHE_DIR"
+
+      - name: Save ccache.
+        if: ${{ !cancelled() && steps.prepare-ccache.outputs.save == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-ccache.outputs.cache-primary-key }}
+
+      - name: Check architecture release output.
+        run: |
+          set -euo pipefail
+          cd "$REPO_NAME/out/Release"
+          test -d AstraGram.app
+          test -x Packer
+          test -x AstraGram.app/Contents/Helpers/TelegramWidgetHelper
+
+          test "$(lipo -archs AstraGram.app/Contents/MacOS/AstraGram)" = "$CMAKE_ARCH"
+          test "$(lipo -archs AstraGram.app/Contents/Helpers/TelegramWidgetHelper)" = "$CMAKE_ARCH"
+          test "$(lipo -archs Packer)" = "$CMAKE_ARCH"
+          test ! -f Updater || test "$(lipo -archs Updater)" = "$CMAKE_ARCH"
+
+      - name: Strip debug symbols.
+        run: |
+          set -euo pipefail
+          cd "$REPO_NAME/out/Release"
+          bin=AstraGram.app/Contents/MacOS/AstraGram
+          before=$(stat -f %z "$bin")
+          strip -x -S "$bin"
+          after=$(stat -f %z "$bin")
+          echo "binary: $before -> $after bytes"
+          size=$(du -sk AstraGram.app | cut -f1)
+          echo "bundle: $((size * 1024)) bytes"
+          if test "$((size * 1024))" -ge 1073741824; then
+            echo "bundle still above the 1 GiB limit of the update format"
+            exit 1
+          fi
+
+      - name: Ad-hoc sign application bundle.
+        run: |
+          set -euo pipefail
+          python3 "$REPO_NAME/Telegram/build/sign_mac.py" \
+            --identity - \
+            --entitlements "$REPO_NAME/Telegram/Telegram/Telegram.entitlements" \
+            "$REPO_NAME/out/Release/AstraGram.app"
+          test ! -f "$REPO_NAME/out/Release/Updater" \
+            || codesign --force --sign - "$REPO_NAME/out/Release/Updater"
+          codesign --verify --deep --strict --verbose=2 "$REPO_NAME/out/Release/AstraGram.app"
+
+      - name: Package release output.
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^AppVersionStrSmall //p' "$REPO_NAME/Telegram/build/version")
+          test -n "$version"
+          cd "$REPO_NAME/out/Release"
+          zip -r "AstraGram-v${version}-macos-${TARGET_ARCH}.zip" AstraGram.app
+          test ! -f Updater || zip "AstraGram-v${version}-macos-${TARGET_ARCH}.zip" Updater
+
+      - name: Pack update.
+        id: update
+        if: ${{ !inputs.build_only }}
+        working-directory: ${{ env.REPO_NAME }}
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          update=$(python3 scripts/package_update.py \
+            --packer out/Release/Packer \
+            --platform macos --arch "$TARGET_ARCH" \
+            --input-dir out/Release --output-dir out/Release \
+            --path AstraGram.app)
+          echo "path=$REPO_NAME/$update" >> "$GITHUB_OUTPUT"
+
+      - name: Write artifact provenance.
+        if: ${{ !inputs.build_only }}
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          SOURCE_RUN_ATTEMPT: ${{ inputs.source_run_attempt }}
+          VERSION: ${{ inputs.version }}
+          APP_UPDATE_VERSION: ${{ inputs.appupdateversion }}
+          UPDATE_PACKAGE: ${{ steps.update.outputs.path }}
+        run: |
+          set -euo pipefail
+          release="$REPO_NAME/out/Release"
+          archive="$release/AstraGram-v${VERSION}-macos-${TARGET_ARCH}.zip"
+          python3 "$REPO_NAME/.github/scripts/build_provenance.py" write-artifact-manifest \
+            --platform macos \
+            --arch "$TARGET_ARCH" \
+            --source-repository Kindness-Net/AstraGram-Desktop \
+            --source-ref "$SOURCE_REF" \
+            --source-sha "$SOURCE_SHA" \
+            --source-run-id "$SOURCE_RUN_ID" \
+            --source-run-attempt "$SOURCE_RUN_ATTEMPT" \
+            --builder-repository "$GITHUB_REPOSITORY" \
+            --builder-run-id "$GITHUB_RUN_ID" \
+            --builder-run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --version "$VERSION" \
+            --appupdateversion "$APP_UPDATE_VERSION" \
+            --output "$release/provenance-macos-${TARGET_ARCH}.json" \
+            --file "$archive" \
+            --file "$UPDATE_PACKAGE"
+
+      - name: Upload architecture artifact.
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.build_only && format('Validation-{0}-AstraGram-macOS-arm64', inputs.source_sha) || 'AstraGram-macOS-arm64' }}
+          path: |
+            ${{ env.REPO_NAME }}/out/Release/AstraGram-v*-macos-arm64.zip
+            ${{ env.REPO_NAME }}/out/Release/${{ env.UPDATER_PREFIX }}*
+            ${{ env.REPO_NAME }}/out/Release/provenance-macos-arm64.json
+          if-no-files-found: error
+          retention-days: 7
